@@ -8,7 +8,7 @@ import functools
 import logging
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ._definitions_generated import REGISTRY
@@ -96,6 +96,9 @@ EpcSelection = Mapping[int, frozenset[int]] | Callable[[int, int], Collection[in
 _VALUE_ESVS = frozenset({ESV.GET_RES, ESV.GET_SNA, ESV.INF, ESV.INFC})
 # Frames received for a device object while it is being set up.
 _MAX_DEFERRED_FRAMES = 64
+# Backoff delays (in seconds) before retrying an incomplete device setup via
+# unicast; after exhausting them, recovery waits for periodic discovery.
+_DEFAULT_SETUP_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 60.0)
 
 
 def _select_epcs(
@@ -379,6 +382,8 @@ class DeviceManager:
         client: HemsClient,
         monitored_epcs: EpcSelection,
         fast_epcs: EpcSelection | None = None,
+        *,
+        setup_retry_delays: Sequence[float] = _DEFAULT_SETUP_RETRY_DELAYS,
     ) -> None:
         """Initialize the device manager.
 
@@ -392,10 +397,22 @@ class DeviceManager:
                 instantaneous power), in the same form as ``monitored_epcs``.
                 EPCs that are not monitored are ignored. Defaults to no
                 fast-poll EPCs for any class.
+            setup_retry_delays: Backoff delays (in seconds) for unicast retries
+                after an incomplete setup. Defaults to ``(5.0, 15.0, 60.0)``.
+                After exhausting these retries, recovery waits for periodic
+                discovery.
+
+        Raises:
+            ValueError: If any delay in ``setup_retry_delays`` is negative.
         """
+        delays = tuple(setup_retry_delays)
+        if any(delay < 0 for delay in delays):
+            raise ValueError("setup_retry_delays must be non-negative")
+
         self._client = client
         self._monitored_epcs = monitored_epcs
         self._fast_epcs = fast_epcs or {}
+        self._setup_retry_delays: tuple[float, ...] = delays
 
         self.data: dict[str, NodeState] = {}
         # Monotonic time of the latest response, notification or instance
@@ -403,6 +420,8 @@ class DeviceManager:
         self.last_activity_at: float | None = None
 
         self._pending_setups: set[str] = set()
+        self._setup_retry_handles: dict[str, asyncio.TimerHandle] = {}
+        self._setup_retry_attempts: dict[str, int] = {}
         # Per-node jobs (setup, INF_REQ, range initialization) and the task
         # running them; nodes run in parallel, jobs of one node in order.
         self._node_jobs: dict[str, deque[Callable[[], Awaitable[object]]]] = {}
@@ -443,6 +462,11 @@ class DeviceManager:
         if self._unsubscribe_runtime is not None:
             self._unsubscribe_runtime()
             self._unsubscribe_runtime = None
+
+        for handle in self._setup_retry_handles.values():
+            handle.cancel()
+        self._setup_retry_handles.clear()
+        self._setup_retry_attempts.clear()
 
         workers = list(self._node_workers.values())
         for worker in workers:
@@ -901,6 +925,7 @@ class DeviceManager:
             if device_key in self.data or device_key in self._pending_setups:
                 continue
 
+            self._clear_setup_retry(device_key)
             self._pending_setups.add(device_key)
             _LOGGER.debug("Discovered new %r from node %s", eoj, node_id)
             result = await self.setup_device(node_id, eoj)
@@ -909,13 +934,66 @@ class DeviceManager:
 
         return new_device_keys
 
+    def _cancel_setup_retry(self, device_key: str) -> None:
+        """Cancel any pending unicast setup retry timer for ``device_key``."""
+        handle = self._setup_retry_handles.pop(device_key, None)
+        if handle is not None:
+            handle.cancel()
+
+    def _clear_setup_retry(self, device_key: str) -> None:
+        """Cancel any pending retry timer and reset retry attempts."""
+        self._cancel_setup_retry(device_key)
+        self._setup_retry_attempts.pop(device_key, None)
+
+    def _schedule_setup_retry(self, node_id: str, eoj: EOJ, device_key: str) -> None:
+        """Schedule a bounded unicast setup retry after an incomplete setup."""
+        if device_key in self.data or device_key in self._setup_retry_handles:
+            return
+        attempt = self._setup_retry_attempts.get(device_key, 0)
+        if attempt >= len(self._setup_retry_delays):
+            return
+        delay = self._setup_retry_delays[attempt]
+        self._setup_retry_attempts[device_key] = attempt + 1
+        self._setup_retry_handles[device_key] = asyncio.get_running_loop().call_later(
+            delay,
+            self._on_setup_retry_timer,
+            node_id,
+            eoj,
+            device_key,
+        )
+        _LOGGER.debug(
+            "Scheduled setup retry %d/%d for %s in %.1fs",
+            attempt + 1,
+            len(self._setup_retry_delays),
+            device_key,
+            delay,
+        )
+
+    def _on_setup_retry_timer(self, node_id: str, eoj: EOJ, device_key: str) -> None:
+        """Enqueue a unicast setup retry when its backoff timer fires."""
+        self._setup_retry_handles.pop(device_key, None)
+        if device_key in self.data or device_key in self._pending_setups:
+            return
+        self._enqueue_node_job(
+            node_id,
+            functools.partial(self._retry_setup_device, node_id, eoj),
+        )
+
+    async def _retry_setup_device(self, node_id: str, eoj: EOJ) -> bool:
+        """Re-run setup for a device whose previous setup did not complete."""
+        device_key = _device_key(node_id, eoj)
+        if device_key in self.data or device_key in self._pending_setups:
+            return False
+        self._pending_setups.add(device_key)
+        return await self.setup_device(node_id, eoj)
+
     async def setup_device(self, node_id: str, eoj: EOJ) -> bool:
         """Set up a device by requesting its properties.
 
         Setup is complete only when a valid manufacturer code (0x8A) and valid
         property maps (0x9D/0x9E/0x9F) are read. Otherwise the device is not
-        registered, so it is set up again when it next appears in an
-        instance list.
+        registered, a bounded unicast retry is scheduled according to
+        ``setup_retry_delays``, and subsequent instance lists also retry setup.
 
         Args:
             node_id: Device node ID.
@@ -926,7 +1004,11 @@ class DeviceManager:
         """
         device_key = _device_key(node_id, eoj)
         try:
-            return await self._setup_device(node_id, eoj, device_key)
+            if await self._setup_device(node_id, eoj, device_key):
+                self._clear_setup_retry(device_key)
+                return True
+            self._schedule_setup_retry(node_id, eoj, device_key)
+            return False
         except GetAbortedError as err:
             _LOGGER.warning(
                 "Setup of %s was not completed and will be retried on the next "
@@ -934,8 +1016,10 @@ class DeviceManager:
                 device_key,
                 err,
             )
+            self._schedule_setup_retry(node_id, eoj, device_key)
             return False
         except ClientStoppedError:
+            self._clear_setup_retry(device_key)
             _LOGGER.debug("Setup of %s was interrupted by the client stop", device_key)
             return False
         except Exception:

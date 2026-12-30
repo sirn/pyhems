@@ -33,6 +33,7 @@ from pyhems.device_manager import (
 )
 from pyhems.frame import Frame
 from pyhems.runtime import (
+    ClientStoppedError,
     HemsClient,
     HemsFrameEvent,
     HemsInstanceListEvent,
@@ -2026,3 +2027,181 @@ class TestDeviceManagerEvents:
         )
 
         client.get.assert_not_awaited()
+
+
+class TestSetupRetry:
+    """Tests for bounded unicast retries after incomplete device setup."""
+
+    @pytest.mark.asyncio
+    async def test_transient_manufacturer_timeout_retries_and_recovers(self) -> None:
+        """A transient GetAbortedError retries via unicast and emits DeviceAdded."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = [
+            GetAbortedError("timeout"),
+            0x000008,
+        ]
+        client.get.return_value = _setup_properties(b"\x00\x00\x08")
+        dm = DeviceManager(client, {}, setup_retry_delays=(0.01, 0.02))
+        events: list[DeviceManagerEvent] = []
+        dm.subscribe(events.append)
+        node_id = "fe00000000000000000000000000000001"
+        device_key = f"{node_id}-013001"
+
+        result = await dm.process_instance_list_event(
+            HemsInstanceListEvent(
+                received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+            )
+        )
+        assert result == []
+        assert device_key in dm._setup_retry_handles
+
+        await asyncio.sleep(0.05)
+        await _drain_node_jobs(dm)
+
+        assert device_key in dm.data
+        assert DeviceAdded(device_key=device_key) in events
+        assert client.read_manufacturer_code.await_count == 2
+        assert dm._setup_retry_handles == {}
+        assert dm._setup_retry_attempts == {}
+        await dm.async_stop()
+
+    @pytest.mark.asyncio
+    async def test_incomplete_property_maps_retry_and_recover(self) -> None:
+        """Missing property maps trigger a bounded retry that completes setup."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = None
+        client.read_manufacturer_code.return_value = 0x000001
+        client.get.side_effect = [
+            [
+                Property(epc=0x9D, edt=b"\x00"),
+                Property(epc=0x9E, edt=b"\x00"),
+                Property(epc=0x9F, edt=b""),
+                Property(epc=0x8A, edt=b"\x00\x00\x01"),
+            ],
+            _setup_properties(),
+        ]
+        dm = DeviceManager(client, {}, setup_retry_delays=(0.01, 0.02))
+        node_id = "fe00000000000000000000000000000001"
+        device_key = f"{node_id}-013001"
+
+        assert (
+            await dm.process_instance_list_event(
+                HemsInstanceListEvent(
+                    received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+                )
+            )
+            == []
+        )
+        assert device_key in dm._setup_retry_handles
+
+        await asyncio.sleep(0.05)
+        await _drain_node_jobs(dm)
+
+        assert device_key in dm.data
+        assert dm._setup_retry_handles == {}
+        assert dm._setup_retry_attempts == {}
+        await dm.async_stop()
+
+    @pytest.mark.asyncio
+    async def test_retries_stop_at_limit_and_reset_on_new_discovery(self) -> None:
+        """Retries stop after exhausting delays, then reset on next discovery."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = GetAbortedError("timeout")
+        dm = DeviceManager(client, {}, setup_retry_delays=(0.01, 0.01))
+        node_id = "fe00000000000000000000000000000001"
+        device_key = f"{node_id}-013001"
+        event = HemsInstanceListEvent(
+            received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+        )
+
+        await dm.process_instance_list_event(event)
+        await asyncio.sleep(0.06)
+        await _drain_node_jobs(dm)
+
+        assert client.read_manufacturer_code.await_count == 3
+        assert device_key not in dm.data
+        assert dm._setup_retry_handles == {}
+
+        # A subsequent discovery resets the retry budget and recovers.
+        client.read_manufacturer_code.side_effect = None
+        client.read_manufacturer_code.return_value = 0x000008
+        client.get.return_value = _setup_properties(b"\x00\x00\x08")
+
+        result = await dm.process_instance_list_event(event)
+
+        assert result == [device_key]
+        assert device_key in dm.data
+        assert dm._setup_retry_attempts == {}
+        await dm.async_stop()
+
+    @pytest.mark.asyncio
+    async def test_new_discovery_cancels_pending_retry_timer(self) -> None:
+        """A fresh instance list cancels any pending retry timer."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = GetAbortedError("timeout")
+        dm = DeviceManager(client, {}, setup_retry_delays=(10.0,))
+        node_id = "fe00000000000000000000000000000001"
+        device_key = f"{node_id}-013001"
+        event = HemsInstanceListEvent(
+            received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+        )
+
+        await dm.process_instance_list_event(event)
+        first_handle = dm._setup_retry_handles[device_key]
+
+        client.read_manufacturer_code.side_effect = None
+        client.read_manufacturer_code.return_value = 0x000008
+        client.get.return_value = _setup_properties(b"\x00\x00\x08")
+
+        result = await dm.process_instance_list_event(event)
+
+        assert first_handle.cancelled()
+        assert result == [device_key]
+        assert dm._setup_retry_handles == {}
+        assert dm._setup_retry_attempts == {}
+        await dm.async_stop()
+
+    @pytest.mark.asyncio
+    async def test_client_stopped_does_not_schedule_retry(self) -> None:
+        """ClientStoppedError clears retry state instead of scheduling a retry."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = ClientStoppedError("stopped")
+        dm = DeviceManager(client, {}, setup_retry_delays=(0.01,))
+        node_id = "fe00000000000000000000000000000001"
+
+        await dm.process_instance_list_event(
+            HemsInstanceListEvent(
+                received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+            )
+        )
+
+        assert dm._setup_retry_handles == {}
+        assert dm._setup_retry_attempts == {}
+
+    @pytest.mark.asyncio
+    async def test_async_stop_cancels_pending_retry_handles(self) -> None:
+        """Stopping the manager cancels pending setup retry timers."""
+        client = _make_client()
+        client.read_manufacturer_code.side_effect = GetAbortedError("timeout")
+        dm = DeviceManager(client, {}, setup_retry_delays=(10.0,))
+        node_id = "fe00000000000000000000000000000001"
+        device_key = f"{node_id}-013001"
+
+        await dm.process_instance_list_event(
+            HemsInstanceListEvent(
+                received_at=1.0, instances=[EOJ(0x013001)], node_id=node_id
+            )
+        )
+        handle = dm._setup_retry_handles[device_key]
+
+        await dm.async_stop()
+
+        assert handle.cancelled()
+        assert dm._setup_retry_handles == {}
+        assert dm._setup_retry_attempts == {}
+
+    def test_negative_setup_retry_delay_raises(self) -> None:
+        """Negative retry delays are rejected upfront."""
+        client = _make_client()
+        with pytest.raises(ValueError, match="non-negative"):
+            DeviceManager(client, {}, setup_retry_delays=(1.0, -0.5))
